@@ -12,10 +12,12 @@ use crossterm::{
 use futures_util::{StreamExt};
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap,
+    },
     Frame, Terminal,
 };
 use reqwest::Client;
@@ -29,6 +31,57 @@ use tokio::signal;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use uuid::Uuid;
+
+// ==================== THEME ====================
+// Discord-inspired palette. Using Rgb keeps colors consistent across the many
+// Linux terminals that remap the 16 ANSI colors to arbitrary user themes.
+const BLURPLE: Color = Color::Rgb(88, 101, 242);
+const GREEN: Color = Color::Rgb(59, 165, 93);
+const RED: Color = Color::Rgb(237, 66, 69);
+const YELLOW: Color = Color::Rgb(254, 215, 92);
+const CYAN: Color = Color::Rgb(0, 191, 224);
+const TEXT: Color = Color::Rgb(220, 221, 222);
+const MUTED: Color = Color::Rgb(148, 155, 164);
+const SURFACE: Color = Color::Rgb(43, 45, 49);
+
+/// Braille spinner — every frame is exactly one cell wide, so it never shifts
+/// surrounding text on terminals with quirky width handling.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn spinner(tick: u64) -> &'static str {
+    SPINNER[(tick as usize / 2) % SPINNER.len()]
+}
+
+/// Rounded, themed block with a styled title. The shared base for every panel.
+fn panel(title: &str, accent: Color) -> Block<'static> {
+    Block::default()
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+}
+
+/// (symbol, color) for a quest status. Symbols are all single-width, no
+/// variation selectors, so list rows stay aligned on every terminal.
+fn status_marker(status: &QuestStatus) -> (&'static str, Color) {
+    match status {
+        QuestStatus::Pending => ("○", MUTED),
+        QuestStatus::InProgress { .. } => ("◐", CYAN),
+        QuestStatus::Completed => ("●", GREEN),
+        QuestStatus::Failed(_) => ("✕", RED),
+        QuestStatus::Skipped(_) => ("–", Color::DarkGray),
+    }
+}
+
+/// Best-effort parse of a trailing "(NN%)" out of a progress string.
+fn parse_percent(s: &str) -> Option<u16> {
+    let start = s.rfind('(')? + 1;
+    let end = s[start..].find('%')? + start;
+    s[start..end].trim().parse::<u16>().ok().map(|p| p.min(100))
+}
 
 // ==================== TYPES ====================
 
@@ -186,6 +239,8 @@ struct App {
     logs: Vec<String>,
     selected_quest: usize,
     cancel: Arc<AtomicBool>,
+    /// Monotonic animation counter, advanced by the render tick.
+    tick: u64,
 }
 
 impl App {
@@ -197,6 +252,7 @@ impl App {
             logs: Vec::new(),
             selected_quest: 0,
             cancel: Arc::new(AtomicBool::new(false)),
+            tick: 0,
         }
     }
 
@@ -672,144 +728,322 @@ async fn run_quest_completion(
 // ==================== TUI ====================
 
 fn ui(f: &mut Frame, app: &mut App) {
-    let chunks = Layout::default()
+    let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),  // Token
-            Constraint::Length(3),  // Status
-            Constraint::Min(10),    // Quests + Details
-            Constraint::Min(5),     // Logs
+            Constraint::Length(1), // Header
+            Constraint::Length(3), // Token
+            Constraint::Length(3), // Status
+            Constraint::Min(8),    // Quests + Details
+            Constraint::Length(9), // Logs
+            Constraint::Length(1), // Footer
         ])
         .split(f.area());
 
-    // Token
-    let token_block = Block::default()
-        .title(if app.state == AppState::InputToken {
-            " Discord Token (Enter to submit, Esc to quit) "
-        } else {
-            " Discord Token (locked) "
-        })
-        .borders(Borders::ALL)
-        .style(Style::default().fg(if app.state == AppState::InputToken {
-            Color::Yellow
-        } else {
-            Color::Gray
-        }));
-    let token_display = if app.state == AppState::InputToken {
-        format!("{}█", app.token)
-    } else {
-        let m = "*".repeat(app.token.len().min(20));
-        format!("{}...", m)
-    };
-    f.render_widget(Paragraph::new(token_display).block(token_block), chunks[0]);
+    render_header(f, root[0]);
+    render_token(f, app, root[1]);
+    render_status(f, app, root[2]);
 
-    // Status
-    let status_text = match &app.state {
-        AppState::InputToken => "Enter your Discord token".to_string(),
-        AppState::FetchingQuests => "Fetching quests...".to_string(),
+    let mid = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(root[3]);
+    render_quest_list(f, app, mid[0]);
+    render_details(f, app, mid[1]);
+
+    render_logs(f, app, root[4]);
+    render_footer(f, app, root[5]);
+}
+
+fn render_header(f: &mut Frame, area: Rect) {
+    let title = Line::from(vec![
+        Span::styled("  Discord ", Style::default().fg(BLURPLE).add_modifier(Modifier::BOLD)),
+        Span::styled("Quest", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+        Span::styled("CLI  ", Style::default().fg(BLURPLE).add_modifier(Modifier::BOLD)),
+        Span::styled("· auto-complete", Style::default().fg(MUTED)),
+    ]);
+    f.render_widget(
+        Paragraph::new(title)
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(SURFACE)),
+        area,
+    );
+}
+
+fn render_token(f: &mut Frame, app: &App, area: Rect) {
+    let editing = app.state == AppState::InputToken;
+    let accent = if editing { YELLOW } else { MUTED };
+    let title = if editing { "Discord Token" } else { "Discord Token · locked" };
+    let body = if editing {
+        // Blinking block cursor driven by the animation tick.
+        let cursor = if (app.tick / 5) % 2 == 0 { "█" } else { " " };
+        Line::from(vec![
+            Span::styled(app.token.clone(), Style::default().fg(TEXT)),
+            Span::styled(cursor, Style::default().fg(YELLOW)),
+        ])
+    } else {
+        let dots = "•".repeat(app.token.len().min(24));
+        Line::from(Span::styled(dots, Style::default().fg(MUTED)))
+    };
+    f.render_widget(Paragraph::new(body).block(panel(title, accent)), area);
+}
+
+fn render_status(f: &mut Frame, app: &App, area: Rect) {
+    let (accent, line) = match &app.state {
+        AppState::InputToken => (
+            MUTED,
+            Line::from(Span::styled(
+                "Paste your Discord token and press Enter",
+                Style::default().fg(MUTED),
+            )),
+        ),
+        AppState::FetchingQuests => (
+            CYAN,
+            Line::from(vec![
+                Span::styled(format!("{} ", spinner(app.tick)), Style::default().fg(CYAN)),
+                Span::styled("Fetching quests…", Style::default().fg(TEXT)),
+            ]),
+        ),
         AppState::Idle => {
             let total = app.quests.len();
             let done = app.quests.iter().filter(|q| matches!(q.status, QuestStatus::Completed)).count();
+            let running = app.quests.iter().filter(|q| matches!(q.status, QuestStatus::InProgress { .. })).count();
             let failed = app.quests.iter().filter(|q| matches!(q.status, QuestStatus::Failed(_))).count();
             let skipped = app.quests.iter().filter(|q| matches!(q.status, QuestStatus::Skipped(_))).count();
-            if done + failed + skipped == total && total > 0 {
-                format!("Done! {}/{}/{} completed/failed/skipped", done, failed, skipped)
-            } else {
-                format!("{} quests — select with ↑↓, press Enter to start, q to quit", total)
-            }
+            let line = Line::from(vec![
+                Span::styled(format!("{total} "), Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+                Span::styled("quests   ", Style::default().fg(MUTED)),
+                Span::styled(format!("● {done} "), Style::default().fg(GREEN)),
+                Span::styled(format!("◐ {running} "), Style::default().fg(CYAN)),
+                Span::styled(format!("✕ {failed} "), Style::default().fg(RED)),
+                Span::styled(format!("– {skipped}"), Style::default().fg(Color::DarkGray)),
+            ]);
+            (BLURPLE, line)
         }
-        AppState::Error(e) => format!("Error: {}", e),
+        AppState::Error(e) => (
+            RED,
+            Line::from(vec![
+                Span::styled("✕ ", Style::default().fg(RED)),
+                Span::styled(e.clone(), Style::default().fg(RED)),
+            ]),
+        ),
     };
-    let status_block = Block::default().title(" Status ").borders(Borders::ALL)
-        .style(Style::default().fg(Color::Cyan));
-    f.render_widget(Paragraph::new(status_text).block(status_block), chunks[1]);
+    f.render_widget(
+        Paragraph::new(line).block(panel("Status", accent)).wrap(Wrap { trim: true }),
+        area,
+    );
+}
 
-    // Split middle row into quest list (left) and details (right)
-    let mid = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chunks[2]);
+fn quest_name(q: &QuestItem) -> &str {
+    q.quest
+        .config
+        .messages
+        .as_ref()
+        .and_then(|m| m.quest_name.as_ref())
+        .map(|s| s.as_str())
+        .unwrap_or(&q.quest.id)
+}
 
-    // Quest list
+fn render_quest_list(f: &mut Frame, app: &mut App, area: Rect) {
     let items: Vec<ListItem> = app.quests.iter().enumerate().map(|(i, q)| {
-        let icon = match &q.status {
-            QuestStatus::Pending => "⏳",
-            QuestStatus::InProgress { .. } => "🔄",
-            QuestStatus::Completed => "✅",
-            QuestStatus::Failed(_) => "❌",
-            QuestStatus::Skipped(_) => "⏭️",
-        };
-        let name = q.quest.config.messages.as_ref()
-            .and_then(|m| m.quest_name.as_ref())
-            .map(|s| s.as_str())
-            .unwrap_or(&q.quest.id);
-        let sty = if i == app.selected_quest {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        let (sym, color) = status_marker(&q.status);
+        // Animate the in-progress marker so the row visibly "lives".
+        let sym = if matches!(q.status, QuestStatus::InProgress { .. }) {
+            spinner(app.tick)
         } else {
-            Style::default()
+            sym
+        };
+        let selected = i == app.selected_quest;
+        let name_style = if selected {
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
         };
         ListItem::new(Line::from(vec![
-            Span::styled(format!(" {} ", icon), Style::default().fg(Color::White)),
-            Span::styled(name.to_string(), sty),
+            Span::styled(if selected { "▌ " } else { "  " }, Style::default().fg(BLURPLE)),
+            Span::styled(format!("{sym} "), Style::default().fg(color)),
+            Span::styled(quest_name(q).to_string(), name_style),
         ]))
     }).collect();
+
     let mut lst = ListState::default();
     lst.select(Some(app.selected_quest));
     f.render_stateful_widget(
         List::new(items)
-            .block(Block::default().title(format!(" Quests ({}) ", app.quests.len())).borders(Borders::ALL))
-            .highlight_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        mid[0], &mut lst,
+            .block(panel(&format!("Quests ({})", app.quests.len()), BLURPLE))
+            .highlight_style(Style::default().bg(Color::Rgb(49, 51, 56))),
+        area,
+        &mut lst,
     );
+}
 
-    // Details
-    let details = if let Some(q) = app.quests.get(app.selected_quest) {
-        let name = q.quest.config.messages.as_ref()
-            .and_then(|m| m.quest_name.as_ref()).map(|s| s.as_str()).unwrap_or("?");
-        let game = q.quest.config.application.as_ref()
-            .and_then(|a| a.name.as_ref()).map(|s| s.as_str()).unwrap_or("?");
-        let pub_ = q.quest.config.messages.as_ref()
-            .and_then(|m| m.game_publisher.as_ref()).map(|s| s.as_str()).unwrap_or("?");
-        let tsk = q.quest.config.task_config_v2.as_ref()
-            .and_then(|t| t.tasks.keys().next()).map(|s| s.as_str()).unwrap_or("?");
-        let exp = q.quest.config.expires_at.as_ref().map(|s| s.as_str()).unwrap_or("?");
-
-        let mut lines = vec![
-            Line::from(vec![Span::styled("Name: ", Style::default().fg(Color::Gray)), Span::raw(name)]),
-            Line::from(vec![Span::styled("Game: ", Style::default().fg(Color::Gray)), Span::raw(game)]),
-            Line::from(vec![Span::styled("Publisher: ", Style::default().fg(Color::Gray)), Span::raw(pub_)]),
-            Line::from(vec![Span::styled("Task: ", Style::default().fg(Color::Gray)), Span::raw(tsk)]),
-            Line::from(vec![Span::styled("Expires: ", Style::default().fg(Color::Gray)), Span::raw(exp)]),
-            Line::from(""),
-        ];
-        match &q.status {
-            QuestStatus::Pending => lines.push(Line::from(Span::styled("Status: Pending", Style::default().fg(Color::Yellow)))),
-            QuestStatus::InProgress { progress } => lines.push(Line::from(Span::styled(format!("Status: In Progress - {}", progress), Style::default().fg(Color::Cyan)))),
-            QuestStatus::Completed => lines.push(Line::from(Span::styled("Status: Completed", Style::default().fg(Color::Green)))),
-            QuestStatus::Failed(e) => lines.push(Line::from(Span::styled(format!("Status: Failed - {}", e), Style::default().fg(Color::Red)))),
-            QuestStatus::Skipped(e) => lines.push(Line::from(Span::styled(format!("Status: Skipped - {}", e), Style::default().fg(Color::DarkGray)))),
-        }
-        lines
-    } else {
-        vec![Line::from("No quest selected")]
+fn render_details(f: &mut Frame, app: &App, area: Rect) {
+    let block = panel("Quest Details", BLURPLE);
+    let Some(q) = app.quests.get(app.selected_quest) else {
+        f.render_widget(
+            Paragraph::new(Span::styled("No quest selected", Style::default().fg(MUTED))).block(block),
+            area,
+        );
+        return;
     };
-    f.render_widget(
-        Paragraph::new(details)
-            .block(Block::default().title(" Quest Details ").borders(Borders::ALL))
-            .wrap(Wrap { trim: true }),
-        mid[1],
-    );
 
-    // Logs
-    let vh = (chunks[3].height.saturating_sub(2)) as usize;
-    let total = app.logs.len();
-    let skip = if total > vh { total - vh } else { 0 };
-    let log_lines: Vec<Line> = app.logs.iter().skip(skip).map(|l| Line::from(Span::raw(l.as_str()))).collect();
+    let game = q.quest.config.application.as_ref()
+        .and_then(|a| a.name.as_ref()).map(|s| s.as_str()).unwrap_or("—");
+    let publisher = q.quest.config.messages.as_ref()
+        .and_then(|m| m.game_publisher.as_ref()).map(|s| s.as_str()).unwrap_or("—");
+    let task = q.quest.config.task_config_v2.as_ref()
+        .and_then(|t| t.tasks.keys().next()).map(|s| s.as_str()).unwrap_or("—");
+    let expires = q.quest.config.expires_at.as_ref().map(|s| s.as_str()).unwrap_or("—");
+
+    let field = |label: &str, value: &str| {
+        Line::from(vec![
+            Span::styled(format!("{label:<11}"), Style::default().fg(MUTED)),
+            Span::styled(value.to_string(), Style::default().fg(TEXT)),
+        ])
+    };
+
+    let (status_label, status_color, progress) = match &q.status {
+        QuestStatus::Pending => ("Pending".to_string(), YELLOW, None),
+        QuestStatus::InProgress { progress } => (format!("In Progress · {progress}"), CYAN, Some(progress.clone())),
+        QuestStatus::Completed => ("Completed".to_string(), GREEN, None),
+        QuestStatus::Failed(e) => (format!("Failed · {e}"), RED, None),
+        QuestStatus::Skipped(e) => (format!("Skipped · {e}"), Color::DarkGray, None),
+    };
+
+    let lines = vec![
+        field("Name", quest_name(q)),
+        field("Game", game),
+        field("Publisher", publisher),
+        field("Task", task),
+        field("Expires", expires),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(format!("{:<11}", "Status"), Style::default().fg(MUTED)),
+            Span::styled(status_label, Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
+        ]),
+    ];
+
+    f.render_widget(block.clone(), area);
+    let inner = block.inner(area);
+
+    // Reserve the last two rows for a progress gauge when one is parseable.
+    if let Some(pct) = progress.as_deref().and_then(parse_percent) {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), rows[0]);
+        f.render_widget(
+            Gauge::default()
+                .gauge_style(Style::default().fg(CYAN).bg(SURFACE))
+                .ratio(pct as f64 / 100.0)
+                .label(Span::styled(
+                    format!("{pct}%"),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                )),
+            rows[1],
+        );
+    } else {
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    }
+}
+
+/// Colorize a log line by its leading "[HH:MM:SS] " timestamp plus keyword cues.
+fn log_line(raw: &str) -> Line<'static> {
+    let (ts, rest) = match raw.find(']') {
+        Some(i) if raw.starts_with('[') => (&raw[..=i], raw[i + 1..].trim_start()),
+        _ => ("", raw),
+    };
+    let lower = rest.to_lowercase();
+    let color = if lower.contains("error") || lower.contains("fail") {
+        RED
+    } else if lower.contains("complete") || lower.contains("enrolled") {
+        GREEN
+    } else if lower.contains("skip") {
+        Color::DarkGray
+    } else {
+        TEXT
+    };
+    Line::from(vec![
+        Span::styled(format!("{ts} "), Style::default().fg(MUTED)),
+        Span::styled(rest.to_string(), Style::default().fg(color)),
+    ])
+}
+
+fn render_logs(f: &mut Frame, app: &App, area: Rect) {
+    let vh = area.height.saturating_sub(2) as usize;
+    let skip = app.logs.len().saturating_sub(vh);
+    let lines: Vec<Line> = app.logs.iter().skip(skip).map(|l| log_line(l)).collect();
     f.render_widget(
-        Paragraph::new(log_lines)
-            .block(Block::default().title(format!(" Logs ({}) ", app.logs.len())).borders(Borders::ALL)),
-        chunks[3],
+        Paragraph::new(lines).block(panel(&format!("Logs ({})", app.logs.len()), MUTED)),
+        area,
     );
+}
+
+fn render_footer(f: &mut Frame, app: &App, area: Rect) {
+    let key = |k: &'static str, label: &'static str| {
+        vec![
+            Span::styled(format!(" {k} "), Style::default().fg(SURFACE).bg(BLURPLE).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {label}   "), Style::default().fg(MUTED)),
+        ]
+    };
+    let mut spans = Vec::new();
+    if app.state == AppState::InputToken {
+        spans.extend(key("Enter", "submit"));
+        spans.extend(key("Esc", "quit"));
+    } else {
+        spans.extend(key("↑↓ / jk", "navigate"));
+        spans.extend(key("Enter", "start quest"));
+        spans.extend(key("q / Esc", "quit"));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(SURFACE)),
+        area,
+    );
+}
+
+/// Apply the result of the background quest fetch to the app state.
+fn handle_fetch_result(app: &mut App, res: Result<AllQuestsResponse, String>) {
+    match res {
+        Ok(response) => {
+            if let Some(blocked) = &response.quest_enrollment_blocked_until {
+                app.state = AppState::Error(format!("Quest enrollment blocked until {}", blocked));
+                return;
+            }
+
+            app.add_log(format!("Found {} quest(s)", response.quests.len()));
+
+            for quest in response.quests {
+                let is_android = quest.config.task_config_v2.as_ref()
+                    .map(|t| {
+                        t.tasks.contains_key("WATCH_VIDEO_ON_MOBILE")
+                            && !t.tasks.contains_key("WATCH_VIDEO")
+                    })
+                    .unwrap_or(false);
+
+                let is_completed = quest.user_status.as_ref()
+                    .and_then(|s| s.completed_at.as_ref()).is_some();
+
+                let is_expired = quest.config.expires_at.as_ref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| chrono::Utc::now() > dt)
+                    .unwrap_or(false);
+
+                let status = if is_completed { QuestStatus::Completed }
+                    else if is_expired { QuestStatus::Skipped("Expired".to_string()) }
+                    else { QuestStatus::Pending };
+
+                app.quests.push(QuestItem { quest, status, task_type: String::new(), is_android });
+            }
+
+            let valid = app.quests.iter().filter(|q| matches!(q.status, QuestStatus::Pending)).count();
+            app.add_log(format!("{} quest(s) ready to complete", valid));
+            app.state = AppState::Idle;
+        }
+        Err(e) => {
+            app.state = AppState::Error(e);
+        }
+    }
 }
 
 // ==================== MAIN ====================
@@ -827,6 +1061,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut event_stream = crossterm::event::EventStream::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<QuestEvent>();
+    let (fetch_tx, mut fetch_rx) = mpsc::unbounded_channel::<Result<AllQuestsResponse, String>>();
+    let mut fetch_started = false;
+    // ~12.5 fps animation tick: smooth spinners without burning CPU.
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
@@ -834,6 +1072,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         terminal.draw(|f| ui(f, &mut app))?;
 
         tokio::select! {
+            _ = ticker.tick() => {
+                app.tick = app.tick.wrapping_add(1);
+            }
+            res = fetch_rx.recv() => {
+                if let Some(res) = res {
+                    handle_fetch_result(&mut app, res);
+                }
+            }
             event = event_stream.next() => {
                 if let Some(Ok(Event::Key(key))) = event {
                     if key.kind == KeyEventKind::Press {
@@ -927,55 +1173,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // State transitions
-        match app.state.clone() {
-            AppState::FetchingQuests => {
-                app.add_log("Connecting to Discord API...".to_string());
-                let client = DiscordClient::new(app.token.clone());
-
-                match client.fetch_quests().await {
-                    Ok(response) => {
-                        if let Some(blocked) = &response.quest_enrollment_blocked_until {
-                            app.state = AppState::Error(format!("Quest enrollment blocked until {}", blocked));
-                            continue;
-                        }
-
-                        let count = response.quests.len();
-                        app.add_log(format!("Found {} quest(s)", count));
-
-                        for quest in response.quests {
-                            let is_android = quest.config.task_config_v2.as_ref()
-                                .map(|t| {
-                                    t.tasks.contains_key("WATCH_VIDEO_ON_MOBILE")
-                                    && !t.tasks.contains_key("WATCH_VIDEO")
-                                })
-                                .unwrap_or(false);
-
-                            let is_completed = quest.user_status.as_ref()
-                                .and_then(|s| s.completed_at.as_ref()).is_some();
-
-                            let is_expired = quest.config.expires_at.as_ref()
-                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                .map(|dt| chrono::Utc::now() > dt)
-                                .unwrap_or(false);
-
-                            let status = if is_completed { QuestStatus::Completed }
-                                else if is_expired { QuestStatus::Skipped("Expired".to_string()) }
-                                else { QuestStatus::Pending };
-
-                            app.quests.push(QuestItem { quest, status, task_type: String::new(), is_android });
-                        }
-
-                        let valid = app.quests.iter().filter(|q| matches!(q.status, QuestStatus::Pending)).count();
-                        app.add_log(format!("{} quest(s) ready to complete", valid));
-                        app.state = AppState::Idle;
-                    }
-                    Err(e) => {
-                        app.state = AppState::Error(format!("{}", e));
-                    }
-                }
-            }
-            _ => {}
+        // Kick off the quest fetch once, in the background, so the spinner keeps
+        // animating instead of the whole UI freezing on a blocking await.
+        if app.state == AppState::FetchingQuests && !fetch_started {
+            fetch_started = true;
+            app.add_log("Connecting to Discord API...".to_string());
+            let token = app.token.clone();
+            let ftx = fetch_tx.clone();
+            tokio::spawn(async move {
+                let client = DiscordClient::new(token);
+                let _ = ftx.send(client.fetch_quests().await);
+            });
         }
     };
 
